@@ -1015,118 +1015,52 @@ function flushSave(s) {
 }
 
 // ---------- archive for the owner: every question and answer of every caller, whatever the way of asking ----------
-// ARCHIVE_EXT = a plain folder extension of Yemot (for example 50), ARCHIVE_PASS = the password of the page /archive
-// files: a<phone>_<YYMMDDHHMMSS>_<n> + q.wav (question recording) / a.wav (answer voice) / t.txt (the text of both)
-const ARC_RAW = String(process.env.ARCHIVE_EXT || '').replace(/^\/+|\/+$/g, '');
-const AD = /^[0-9]+(\/[0-9]+)*$/.test(ARC_RAW) ? '/' + ARC_RAW : '';
-const ARCHIVE_PASS = String(process.env.ARCHIVE_PASS || '');
-let arcN = 0;
+// two plain folder extensions of Yemot, both are optional:
+//   ARCHIVE_EXT      (for example 50): a folder per phone number inside it (/50/<phone>); if Yemot does not create the folder
+//                    from an upload, the files go flat into /50
+//   ARCHIVE_DATE_EXT (for example 25): no folders, all the files flat; the name starts with the date and the time, so the file
+//                    manager sorts them in the order they were asked
+// names: YYYYMMDD_HHMMSS_<phone>_1q.wav = the question recording, ..._2a.wav = the answer voice, ..._3t.txt = the text of both
+const extPath = v => { const r = String(v || '').replace(/^\/+|\/+$/g, ''); return /^[0-9]+(\/[0-9]+)*$/.test(r) ? '/' + r : ''; };
+const AD = extPath(process.env.ARCHIVE_EXT);
+const DD = extPath(process.env.ARCHIVE_DATE_EXT);
 const arcStamp = () => {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hourCycle: 'h23', year: '2-digit', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
     .formatToParts(new Date()).filter(x => x.type !== 'literal').map(x => [x.type, x.value]));
-  return p.year + p.month + p.day + p.hour + p.minute + p.second;
+  return p.year + p.month + p.day + '_' + p.hour + p.minute + p.second;
 };
-// one folder per phone number inside the archive extension (for example /50/0501234567); if Yemot does not create the folder
-// from an upload, the files go flat into the archive extension (the phone number stays in the file name, so they sort by caller)
+const arcPut = (base, sv, text, dl, d) => {
+  const jobs = [uploadText(base + '_3t', text, dl, d)];
+  if (sv.qa) jobs.push(upload(base + '_1q', sv.qa, dl, d, 20000));
+  if (sv.aa) jobs.push(upload(base + '_2a', sv.aa, dl, d, 30000));
+  return Promise.allSettled(jobs);
+};
+const arcLog = (where, res) => res.forEach(r => { if (r.status === 'rejected') console.error('archive file failed in', where + ':', String(r.reason && r.reason.message).slice(0, 120)); });
 let arcSubDown = 0;
 async function archiveTurn(s, sv) {
-  if (!AD) return;
-  const base = 'a' + (s.ph || '') + '_' + arcStamp() + '_' + (arcN = (arcN + 1) % 1000);
+  if (!AD && !DD) return;
+  const base = arcStamp() + '_' + (s.ph || '0000');
   const dl = Date.now() + 120000;
   const text = 'שאלה: ' + (sv.qt || '') + '\n\nתשובה: ' + (sv.at || '');
-  const put = d => {
-    const jobs = [uploadText(base + 't', text, dl, d)];
-    if (sv.qa) jobs.push(upload(base + 'q', sv.qa, dl, d, 20000));
-    if (sv.aa) jobs.push(upload(base + 'a', sv.aa, dl, d, 30000));
-    return Promise.allSettled(jobs);
-  };
-  let res = null;
-  if (Date.now() > arcSubDown) {
-    res = await put(AD + '/' + (s.ph || '0000'));
-    if (res.every(r => r.status === 'rejected')) {
-      arcSubDown = Date.now() + 3600000;
-      console.error('archive: phone folder was not created, saving flat in', AD, String(res[0].reason && res[0].reason.message).slice(0, 120));
-      res = null;
+  const jobs = [];
+  if (DD) jobs.push(arcPut(base, sv, text, dl, DD).then(r => arcLog(DD, r)));
+  if (AD) jobs.push((async () => {
+    let res = null, where = AD;
+    if (Date.now() > arcSubDown) {
+      where = AD + '/' + (s.ph || '0000');
+      res = await arcPut(base, sv, text, dl, where);
+      if (res.every(r => r.status === 'rejected')) {
+        arcSubDown = Date.now() + 3600000;
+        console.error('archive: phone folder was not created, saving flat in', AD);
+        res = null;
+      }
     }
-  }
-  if (!res) res = await put(AD);
-  res.forEach(r => { if (r.status === 'rejected') console.error('archive file failed:', String(r.reason && r.reason.message).slice(0, 120)); });
+    if (!res) { where = AD; res = await arcPut(base, sv, text, dl, AD); }
+    arcLog(where, res);
+  })());
+  await Promise.allSettled(jobs);
   console.log('archive saved', base);
 }
-const arcAuth = req => !!ARCHIVE_PASS && safeEq(String(req.get('x-archive-pass') || ''), ARCHIVE_PASS);
-const arcName = v => /^a[0-9]*_[0-9]{12}_[0-9]+$/.test(String(v || '')) ? String(v) : '';
-const ARCHIVE_PAGE = `<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ארכיון שיחות</title>
-<style>body{font-family:Arial,sans-serif;max-width:900px;margin:20px auto;padding:0 14px;line-height:1.5}input,button{font-size:15px;padding:6px 10px;margin:3px}details{border:1px solid #ccc;border-radius:6px;margin:8px 0;padding:6px 10px}summary{cursor:pointer;font-weight:bold}.t{border-top:1px solid #eee;padding:8px 0}.x{white-space:pre-wrap;background:#f6f6f6;padding:8px;margin-top:6px;border-radius:4px}#msg{font-weight:bold;margin:8px 0}</style></head><body>
-<h2>ארכיון שאלות ותשובות</h2>
-<input id="pw" type="password" placeholder="סיסמה"><button id="go">טעינה</button><input id="flt" inputmode="numeric" placeholder="סינון לפי מספר טלפון"><div id="msg"></div><div id="l"></div>
-<script>
-var $=function(i){return document.getElementById(i)};
-var TURNS=[];
-function say(t){$('msg').textContent=t}
-function hd(){return{'x-archive-pass':$('pw').value}}
-function when(id){var s=id.split('_')[1];return s.substr(4,2)+'/'+s.substr(2,2)+'/20'+s.substr(0,2)+' '+s.substr(6,2)+':'+s.substr(8,2)+':'+s.substr(10,2)}
-async function get(id,k){var r=await fetch('/archive/file?name='+id+'&kind='+k,{headers:hd()});if(!r.ok)throw new Error('הקובץ לא נמצא');return r}
-async function play(id,k,b){b.disabled=true;try{var r=await get(id,k);var u=URL.createObjectURL(await r.blob());var a=new Audio(u);await a.play()}catch(e){say(e.message)}b.disabled=false}
-async function save(id,k){try{var r=await get(id,k);var a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download=id+k+'.wav';a.click()}catch(e){say(e.message)}}
-async function show(id,box){try{var r=await get(id,'t');box.textContent=await r.text()}catch(e){say(e.message)}}
-function btn(txt,fn){var b=document.createElement('button');b.textContent=txt;b.onclick=function(){fn(b)};return b}
-function row(t){var d=document.createElement('div');d.className='t';var h=document.createElement('strong');h.textContent=when(t.id);d.appendChild(h);
-var box=document.createElement('div');box.className='x';
-if(t.t)d.appendChild(btn('הצגת טקסט',function(){show(t.id,box)}));
-if(t.q){d.appendChild(btn('▶ שאלה',function(b){play(t.id,'q',b)}));d.appendChild(btn('הורדה',function(){save(t.id,'q')}))}
-if(t.a){d.appendChild(btn('▶ תשובה',function(b){play(t.id,'a',b)}));d.appendChild(btn('הורדה',function(){save(t.id,'a')}))}
-d.appendChild(btn('מחיקה',async function(){if(!confirm('למחוק?'))return;await fetch('/archive/delete?name='+t.id,{method:'POST',headers:hd()});d.remove()}));
-d.appendChild(box);return d}
-function render(){var f=$('flt').value.replace(/[^0-9]/g,'');var by={};
-TURNS.forEach(function(t){if(f&&t.ph.indexOf(f)<0)return;(by[t.ph]=by[t.ph]||[]).push(t)});
-var l=$('l');l.innerHTML='';var keys=Object.keys(by);say(keys.length?keys.length+' מספרים':'אין שיחות');
-keys.forEach(function(k){var dt=document.createElement('details');var sm=document.createElement('summary');sm.textContent=(k||'מספר לא מזוהה')+' ('+by[k].length+' שאלות)';dt.appendChild(sm);by[k].forEach(function(t){dt.appendChild(row(t))});l.appendChild(dt)})}
-$('go').onclick=async function(){say('טוען...');try{var r=await fetch('/archive/list',{headers:hd()});var j=await r.json();if(!r.ok){say(j.error||'שגיאה');return}TURNS=j.turns;render()}catch(e){say('שגיאה: '+e.message)}};
-$('flt').oninput=render;
-</script></body></html>`;
-app.get('/archive', (req, res) => res.type('html').send(ARCHIVE_PAGE));
-app.get('/archive/list', async (req, res) => {
-  if (!AD) return res.status(400).json({ error: 'ARCHIVE_EXT לא הוגדר בשירות' });
-  if (!arcAuth(req)) return res.status(403).json({ error: 'סיסמה שגויה או שלא הוגדרה ARCHIVE_PASS' });
-  try {
-    const r = await http(YM + 'GetIVR2Dir?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent('ivr2:' + AD), {}, 20000, Date.now() + 25000);
-    const j = await r.json().catch(() => ({}));
-    if (j.responseStatus !== 'OK') throw new Error('list failed ' + JSON.stringify(j).slice(0, 120));
-    const map = new Map();
-    for (const m of JSON.stringify(j).matchAll(/(?<![A-Za-z0-9_])a([0-9]*)_([0-9]{12})_([0-9]+)([qat])\.(?:wav|txt)/g)) {
-      const id = 'a' + m[1] + '_' + m[2] + '_' + m[3];
-      const t = map.get(id) || { id, ph: m[1], q: false, a: false, t: false };
-      t[m[4]] = true;
-      map.set(id, t);
-    }
-    const turns = [...map.values()].sort((x, y) => (y.id.split('_')[1] + y.id.split('_')[2]).localeCompare(x.id.split('_')[1] + x.id.split('_')[2])).slice(0, 1500);
-    res.json({ turns });
-  } catch (e) {
-    res.status(500).json({ error: String(e.message).slice(0, 200) });
-  }
-});
-app.get('/archive/file', async (req, res) => {
-  if (!AD) return res.status(400).json({ error: 'ARCHIVE_EXT לא הוגדר בשירות' });
-  if (!arcAuth(req)) return res.status(403).json({ error: 'סיסמה שגויה או שלא הוגדרה ARCHIVE_PASS' });
-  const name = arcName(req.query.name), kind = String(req.query.kind || '');
-  if (!name || !['q', 'a', 't'].includes(kind)) return res.status(400).json({ error: 'בקשה לא תקינה' });
-  try {
-    const r = await http(YM + 'DownloadFile?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent(yp(name + kind + (kind === 't' ? '.txt' : ''), AD)), {}, 30000, Date.now() + 35000);
-    const b = Buffer.from(await r.arrayBuffer());
-    if (!r.ok || b.length < 5 || (b[0] === 0x7b && kind !== 't')) return res.status(404).json({ error: 'הקובץ לא נמצא' });
-    res.type(kind === 't' ? 'text/plain; charset=utf-8' : 'audio/wav').send(b);
-  } catch (e) {
-    res.status(500).json({ error: String(e.message).slice(0, 200) });
-  }
-});
-app.post('/archive/delete', (req, res) => {
-  if (!AD) return res.status(400).json({ error: 'ARCHIVE_EXT לא הוגדר בשירות' });
-  if (!arcAuth(req)) return res.status(403).json({ error: 'סיסמה שגויה או שלא הוגדרה ARCHIVE_PASS' });
-  const name = arcName(req.query.name);
-  if (!name) return res.status(400).json({ error: 'בקשה לא תקינה' });
-  del(name + 'q', AD); del(name + 'a', AD); del(name + 't.txt', AD);
-  res.json({ ok: true });
-});
 
 // reads the file list of the history extension and groups the files of this caller into conversations, newest first
 async function histList(ph, deadline) {
