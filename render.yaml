@@ -24,7 +24,9 @@ services:
         value: "9"
       - key: ARCHIVE_EXT
         value: "50"
-      - key: ARCHIVE_PASS
+      - key: ARCHIVE_DATE_EXT
+        value: "25"
+      - key: EXTRA_INSTRUCTION
         sync: false
       - key: GEMINI_API_KEYS
         sync: false
