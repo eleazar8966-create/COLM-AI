@@ -67,12 +67,21 @@ const MAXW = Math.min(1000, Math.max(50, parseInt(process.env.MAX_WORDS, 10) || 
 // answers longer than this many characters are read by the Yemot voice (no Gemini voice quota); default: always Gemini voice
 const VOICE_MAX = Number(process.env.VOICE_MAX_CHARS) || 1000000;
 const EXTRA = String(process.env.EXTRA_INSTRUCTION || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
+// moderation (optional): BLACKLIST_EXT = the extension whose BlackList.ini receives the number (for example 3),
+// REPORT_EXT = a plain folder that receives the recordings for the owner (for example 70),
+// BLOCK_STRIKES = how many unsuitable questions before the number is blocked (default 1)
+function plainExt(v) { const r = String(v || '').replace(/^\/+|\/+$/g, ''); return /^[0-9]+(\/[0-9]+)*$/.test(r) ? '/' + r : ''; }
+const BLD = plainExt(process.env.BLACKLIST_EXT);
+const RPD = plainExt(process.env.REPORT_EXT);
+const MOD_ON = !!BLD;
+const BLOCK_STRIKES = Math.max(1, parseInt(process.env.BLOCK_STRIKES, 10) || 1);
+const MOD_HINT = ' אם השאלה עוסקת בתוכן לא צנוע, בשפה גסה או בתוכן שאינו הולם קו טלפון ציבורי לשומרי תורה ומצוות, התחל את התשובה בתג [[BLOCK]] ואחריו משפט קצר אחד בלבד שבו אתה אומר בנימוס שאי אפשר לענות על השאלה הזאת. שאלה עניינית רפואית, הלכתית או חינוכית אינה נחשבת כזו ואין לסמן אותה. לעולם אל תזכיר את התג בטקסט אחר.';
 // no content filter: the assistant answers on any topic from its general knowledge
 const BROAD = ' יש לך ידע רחב בכל תחום, ואתה עונה בחופשיות ובפירוט על כל שאלה בכל נושא, כולל ספורט, חדשות, פוליטיקה, ביטחון, מדע, היסטוריה ותרבות.';
 const buildSys = (mode, extra) => 'אתה עוזר קולי בטלפון.' + BROAD +
   '' + (MAXW >= 300 ? ' ענה בעברית כמו ג׳מיני: תשובה ארוכה, עשירה ומפורטת, זורמת ורכה לאוזן, בשפה טבעית של דיבור ובפסקאות קצרות. הרחב, הסבר את הרקע, תן דוגמאות, פרטים והקשר, והשלם את התמונה בלי למהר ובלי לקצר. אורך התשובה הוא עד ' + MAXW + ' מילים. רק לברכה או למשפט שיחתי קצר ענה בקצרה.' : ' ענה בעברית בתמציתיות: תשובה ברורה וקצרה, בשפה טבעית של דיבור. אורך התשובה הוא עד ' + MAXW + ' מילים. אם המשתמש ביקש במפורש פירוט או הסבר מורחב, אפשר להרחיב.') + ' בלי רשימות, בלי כוכביות ובלי סימנים מיוחדים, כך שיהיה נעים להקשיב לה בטלפון. המשתמש יכול לעצור את התשובה בכל רגע בהקשה על מקש ולהמשיך את השיחה, לכן שאלות המשך מתייחסות לתשובה הקודמת שלך. ' +
   (EXTRA ? 'הנחיה כללית מהבעלים: ' + EXTRA + ' ' : '') +
-  (extra ? 'הנחיה לשלוחה הזאת מהבעלים: ' + extra + ' ' : '') + VOICE_CTL + TRANSCRIBE_HINT + (HAS_SEARCH ? SEARCH_HINT : '') + (HAS_FOUND ? FOUND_HINT : '') + (HAS_MEDIA ? MEDIA_HINT : '');
+  (extra ? 'הנחיה לשלוחה הזאת מהבעלים: ' + extra + ' ' : '') + VOICE_CTL + TRANSCRIBE_HINT + (HAS_SEARCH ? SEARCH_HINT : '') + (HAS_FOUND ? FOUND_HINT : '') + (HAS_MEDIA ? MEDIA_HINT : '') + (MOD_ON ? MOD_HINT : '');
 
 // one entry per Yemot extension: its own character mode, extra instruction and opening message
 let CFG = [];
@@ -485,9 +494,11 @@ const LONG_RE = /^\s*(?:תפרט|תרחיב|תאריך את התשוב(?:ה|ות
 function parseCtl(text) {
   const ctl = {};
   let q = '';
-  const noQ = text.replace(/\[\[\s*Q\s*:([^\]]*)\]\]/gi, (m, v) => { if (!q) q = v.replace(/\s+/g, ' ').trim(); return ' '; });
+  let block = false;
+  const noB = text.replace(/\[\[\s*BLOCK\s*\]\]/gi, () => { block = true; return ' '; });
+  const noQ = noB.replace(/\[\[\s*Q\s*:([^\]]*)\]\]/gi, (m, v) => { if (!q) q = v.replace(/\s+/g, ' ').trim(); return ' '; });
   const clean = noQ.replace(/\[\[\s*(VOICE|PACE|LEN)\s*:\s*([a-z]+)\s*\]\]/gi, (m, k, v) => { ctl[k.toLowerCase()] = v.toLowerCase(); return ' '; });
-  return { text: clean.replace(/\s+/g, ' ').trim(), ctl, q: q.slice(0, 500) };
+  return { text: clean.replace(/\s+/g, ' ').trim(), ctl, q: q.slice(0, 500), block };
 }
 
 // long answers are read in pieces, in parallel, and joined into one 8 kHz file
@@ -892,6 +903,48 @@ async function holdStep(s, id) {
 }
 
 // one turn: take the recording (or the typed text), ask Gemini, read the answer aloud, upload it; returns the reply for Yemot
+// ---------- moderation: an unsuitable question adds the number to BlackList.ini and sends the recording to the report folder ----------
+const strikes = {};
+let blChain = Promise.resolve();
+async function addToBlackList(ph) {
+  if (!BLD || !ph) return;
+  const path = 'ivr2:' + BLD + '/BlackList.ini';
+  const r = await http(YM + 'DownloadFile?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent(path), {}, 15000, Date.now() + 20000);
+  const b = Buffer.from(await r.arrayBuffer());
+  // an error answer of Yemot is JSON: then the list is not touched at all
+  if (!r.ok || (b.length && b[0] === 0x7b)) throw new Error('BlackList.ini could not be read, nothing was changed');
+  const cur = b.toString('utf-8').replace(/^\uFEFF/, '');
+  if (cur.split(/\r?\n/).some(x => x.replace(/\D/g, '') === ph)) return;
+  const next = (cur.replace(/\s+$/, '') + '\n' + ph).replace(/^\n/, '') + '\n';
+  const w = await http(YM + 'UploadTextFile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token: TOKEN, what: path, contents: next })
+  }, 15000, Date.now() + 20000);
+  const j = await w.json().catch(() => ({}));
+  if (!w.ok || j.responseStatus !== 'OK') throw new Error('BlackList.ini was not saved ' + JSON.stringify(j).slice(0, 150));
+  console.log('blacklist: added', ph);
+}
+async function reportCaller(s, qAudio, qt, reply) {
+  if (!RPD) return;
+  const base = arcStamp() + '_' + (s.ph || '0000');
+  const dl = Date.now() + 120000;
+  const jobs = [uploadText(base + '_3t', 'שאלה: ' + (qt || '') + '\n\nתשובת המערכת: ' + (reply || ''), dl, RPD)];
+  if (qAudio) jobs.push(upload(base + '_1q', qAudio, dl, RPD, 20000));
+  const res = await Promise.allSettled(jobs);
+  res.forEach(r => { if (r.status === 'rejected') console.error('report file failed:', String(r.reason && r.reason.message).slice(0, 120)); });
+}
+// returns true when the number was blocked
+function moderate(s, qAudio, qt, reply) {
+  const ph = s.ph || '';
+  const key = ph || s.name;
+  strikes[key] = (strikes[key] || 0) + 1;
+  const blocked = !!ph && strikes[key] >= BLOCK_STRIKES;
+  reportCaller(s, qAudio, qt, reply).catch(e => console.error('report failed:', String(e.message).slice(0, 120)));
+  if (blocked) blChain = blChain.then(() => addToBlackList(ph)).catch(e => console.error('blacklist failed:', String(e.message).slice(0, 200)));
+  return blocked;
+}
+
 async function doTurn(s, q, id, T0, typed) {
   const ask = pre => tapAny(s, pre);
   // after the answer the caller is invited to type or record the next question
@@ -921,6 +974,14 @@ async function doTurn(s, q, id, T0, typed) {
     let text = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
     if (!text) throw new Error('empty answer ' + JSON.stringify((a.promptFeedback || {})).slice(0, 100));
     const ctl = parseCtl(text);
+    if (MOD_ON && ctl.block) {
+      const blocked = moderate(s, qAudio, tq || ctl.q, ctl.text);
+      console.log(id, 'moderation flag:', blocked ? 'number blocked' : 'warning only');
+      s.save = null;
+      const msg = sp(ctl.text) || sp('לא ניתן לענות על שאלה זו');
+      if (blocked) return 'id_list_message=t-' + msg;
+      return more('t-' + msg);
+    }
     text = ctl.text || 'בסדר';
     if (ctl.ctl.voice === 'male' || ctl.ctl.voice === 'female') s.vc = ctl.ctl.voice;
     else if (ctl.ctl.voice === 'default') s.vc = '';
