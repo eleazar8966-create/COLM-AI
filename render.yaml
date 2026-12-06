@@ -26,6 +26,12 @@ services:
         value: "50"
       - key: ARCHIVE_DATE_EXT
         value: "25"
+      - key: BLACKLIST_EXT
+        value: "3"
+      - key: REPORT_EXT
+        value: "70"
+      - key: BLOCK_STRIKES
+        value: "1"
       - key: EXTRA_INSTRUCTION
         sync: false
       - key: GEMINI_API_KEYS
