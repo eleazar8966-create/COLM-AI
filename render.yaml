@@ -32,6 +32,10 @@ services:
         value: "70"
       - key: BLOCK_STRIKES
         value: "1"
+      - key: DAILY_LIMIT
+        value: "20"
+      - key: DAILY_EXT
+        sync: false
       - key: EXTRA_INSTRUCTION
         sync: false
       - key: GEMINI_API_KEYS
